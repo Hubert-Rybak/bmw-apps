@@ -177,7 +177,7 @@ class Display {
         // mgu-render/1 for every app that draws no pixel images (Doom: "chrome": false)
         const native = this.screen.chrome !== false && process.env.MGU_RENDERD_PROTO !== 'upstream';
         const gpu = this.gpu = new RenderClient(this.spec.id, this.log, Object.assign({ native }, file ? { file } : {}));
-        gpu.on('ready', () => { if (this.gpu !== gpu) return; this._place(); this._syncVisible(); this._grab(); });
+        gpu.on('ready', () => { if (this.gpu !== gpu) return; this._place(); this._syncVisible(); this._grab(); this._reclaim(); });
         gpu.on('tick', () => { if (this.gpu === gpu) { this.tickT = Date.now(); this.tickHandlers.forEach((fn) => fn()); } });
         gpu.on('close', () => { if (this.gpu === gpu) { clearTimeout(this.frontTimer); this.blocked = false; this._lost(); } });
         gpu.on('stats', (s) => { this.gpuStats = s; });
@@ -189,6 +189,7 @@ class Display {
             clearTimeout(this.frontTimer);
             if (st.front) {
                 this._ctlRetry(gpu);
+                this._reclaim();
                 if (this.blocked) { this.blocked = false; this.log.info('display: renderer has the app in front again'); this.lastWords = null; this._syncVisible(); this._grab(); this._hmiBar(); }
                 return;
             }
@@ -667,7 +668,12 @@ class Display {
             return;
         }
         this.gpu.show(on);
-        if (on) this.lastWords = null;
+        if (on) { this.lastWords = null; this._reclaim(); }
+    }
+
+    /** The last frame's claims again (claim() sends only a change, and a new connection none yet). */
+    _reclaim() {
+        if (this.claims && this.gpu && this.gpu.ready && this.place) this.claims();
     }
 
     /** GPU path usable for this screen right now? */
@@ -732,9 +738,11 @@ class Display {
                 out = this._compose();
             } else { this.app = null; this._reach(r.extraUsed); }
             this._send(name, out, softImage, false);
-            if (this.place.full && r.chrome) this._claimTabs(this.chromeRec.tabRects, null);
-            else if (this.own()) this._claimTabs(null, null);
-            else this._claimTabs(r.tabRects, r);
+            // the claims of this frame, sent again when the renderer connects or shows the app (_reclaim): an app that
+            // draws only on changes sends no frame then, and a new connection starts without claims
+            this.claims = this.place.full && r.chrome ? () => this._claimTabs(this.chromeRec.tabRects, null)
+                : this.own() ? () => this._claimTabs(null, null) : () => this._claimTabs(r.tabRects, r);
+            this.claims();
             // the HMI's own image under the renderer's surface: a plain background, once
             const t = this.theme();
             if (this.bgShown !== t.bg) {
@@ -855,7 +863,10 @@ class Display {
         if (sx > end) { c.fillRect(end, 0, sx - end, FULL.headH - 2, HMI.headBg); c.fillRect(end, FULL.headH - 2, sx - end, 2, G.withAlpha('#ffffff', 0.22)); }
         // the tab the controller is on (the kit holds it: Display._ccu)
         const ft = this.focusTab != null && (!this.sheet || this.sheetHead) && (c.tabRects || []).find((q) => q.i === this.focusTab);
-        if (ft) c.strokeRoundRect(ft.x + 4, ft.y + 10, ft.w - 8, ft.h - 20, 10, 2, t.sel || t.accent);
+        if (ft) {
+            c.strokeRoundRect(ft.x + 1, ft.y + 7, ft.w - 2, ft.h - 14, 12, 5, G.withAlpha(t.sel || t.accent, 0.28));
+            c.strokeRoundRect(ft.x + 4, ft.y + 10, ft.w - 8, ft.h - 20, 10, 2.5, t.sel || t.accent);
+        }
         // the page button (or row) the controller is on, and one just pressed
         const k = pl.scale, onPage = (key) => !this.sheet && key && (this.pageTargets || []).find((q) => 'tgt:' + q.key === key);
         const pt = onPage(this.focusKey), pp = Date.now() - this.pressedT < 300 && onPage(this.pressed);
@@ -865,7 +876,13 @@ class Display {
         const sb = this.focusKey === 'scroll' && !this.sheet && this.pageScroll;
         if (sb === true) c.strokeRoundRect(hx + 6, FULL.headH + 6, W - hx - 12, H - this.barH() - FULL.headH - 12, 14, 3, G.withAlpha(t.sel || t.accent, 0.8));
         else if (sb && sb.bar) c.roundRect((sb.bar.x - 2) * k + pl.ox, sb.bar.y * k + pl.oy, (sb.bar.w + 4) * k, sb.bar.h * k, (sb.bar.w / 2 + 2) * k, t.sel || t.accent);
-        if (pt) c.strokeRoundRect(pt.x * k + pl.ox - 5, pt.y * k + pl.oy - 5, pt.w * k + 10, pt.h * k + 10, (pt.r != null ? pt.r : pt.h / 2) * k + 5, 3, t.sel || t.accent);
+        // the controller's mark: a white ring in a halo of the theme's colour (clear on a filled button too), the button lifted a little
+        if (pt) {
+            const S = t.sel || t.accent, fx = pt.x * k + pl.ox, fy = pt.y * k + pl.oy, fw = pt.w * k, fh = pt.h * k, fr = (pt.r != null ? pt.r : pt.h / 2) * k;
+            c.roundRect(fx, fy, fw, fh, fr, G.withAlpha('#ffffff', 0.08));
+            c.strokeRoundRect(fx - 8, fy - 8, fw + 16, fh + 16, fr + 8, 6, G.withAlpha(S, 0.55));
+            c.strokeRoundRect(fx - 4, fy - 4, fw + 8, fh + 8, fr + 4, 2.5, '#ffffff');
+        }
         // the strip's bottom edge continues under the see-through part
         c.fillRect(sx, 0, W - sx, FULL.headH, HMI.headBg);
         c.fillRect(sx, FULL.headH - 2, W - sx, 2, G.withAlpha('#ffffff', 0.22));
