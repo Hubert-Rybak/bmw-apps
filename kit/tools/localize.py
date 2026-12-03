@@ -34,10 +34,15 @@ def languages():
     return ['en'] + sorted(p.stem for p in LOCALES.glob('*.json') if p.stem != 'en')
 
 
-def load_locale(language):
+def load_locale(language, app_id=None):
     if language not in languages():
         raise ValueError('Unknown language: ' + language)
-    return {} if language == 'en' else json.loads((LOCALES / (language + '.json')).read_text(encoding='utf-8'))
+    words = {} if language == 'en' else json.loads((LOCALES / (language + '.json')).read_text(encoding='utf-8'))
+    if language == 'zh-CN' and app_id:
+        overlay = LOCALES / 'apps' / app_id / 'zh-CN.json'
+        if overlay.is_file():
+            words.update(json.loads(overlay.read_text(encoding='utf-8')))
+    return words
 
 
 def text(value, words):
@@ -52,7 +57,7 @@ def package_version(version, language):
 
 def localize_spec(spec, language):
     language = normalize_language(language)
-    words = load_locale(language)
+    words = load_locale(language, spec['id'])
     s = copy.deepcopy(spec)
     s['version'] = package_version(s['version'], language)
     s['title'] = text(s['title'], words)
@@ -71,9 +76,9 @@ def localize_spec(spec, language):
     return s
 
 
-def unicode_resources(ui, strings, language='en', prefix='SID_CN_STATIC_'):
+def unicode_resources(ui, strings, language='en', prefix='SID_CN_STATIC_', app_id=None):
     """Localize static resources; give initial Text cells stable Unicode StringIds (prefix + a number)."""
-    words = load_locale(language)
+    words = load_locale(language, app_id)
     counter = [0]
 
     def visit(obj):
