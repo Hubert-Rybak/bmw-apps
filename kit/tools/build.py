@@ -17,7 +17,7 @@ import gzip, json, os, re, shutil, sys, tarfile, tempfile, uuid
 from xml.sax.saxutils import escape
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pack_data  # noqa: E402
-from localize import unicode_resources, localize_spec, load_locale, languages, credit, credit_name, normalize_language
+from localize import unicode_resources, localize_spec, load_locale, languages, credit, credit_name, normalize_language, discover_hmi_locales, text as localize_text
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
@@ -34,6 +34,10 @@ LANGS = ['ar_AE', 'cs_CZ', 'da_DK', 'de_DE', 'el_GR', 'en_GB', 'en_US', 'es_ES',
 NATIVE = ['certmgr', 'codings', 'ecu', 'nare_logging', 'necemapaths', 'personalization',
           'smrf-native-cpp', 'someip', 'wscpp-client']
 
+# The cluster's shown time, for the car's time zone (kit/runtime/carclock.js).
+CLOCK_IFACE, CLOCK_FIELD = 'de.bmw.infotainment.KombiIF', 'statusShowTimeDate'
+# the controller for every app, for a head unit whose HMI has no controller gate (kit/runtime/display.js frontCcu)
+CCU_IFACE, CCU_FIELD = 'de.bmw.infotainment.controlelements.FrontCCU', 'statusRotaryEncoderState'
 # Platform proxies every OAP app needs (same set BMW's apps declare).
 PLATFORM_PROXIES = {
     "de.bmw.infotainment.hmi.entrypoint.EntryPoint": "*",
@@ -387,6 +391,17 @@ def manifest_for(spec):
         else:
             entry = '*'
         proxies[iface] = entry
+    # the car's time zone for every app (kit/runtime/carclock.js), beside the app's own KombiIF fields
+    k = proxies.get(CLOCK_IFACE)
+    if k is None:
+        proxies[CLOCK_IFACE] = {'instances': '1', 'attributes': {CLOCK_FIELD: 'rs'}}
+    elif isinstance(k, dict):
+        k.setdefault('attributes', {}).setdefault(CLOCK_FIELD, 'rs')
+    c = proxies.get(CCU_IFACE)
+    if c is None:
+        proxies[CCU_IFACE] = {'instances': '1', 'attributes': {CCU_FIELD: 'rs'}}
+    elif isinstance(c, dict):
+        c.setdefault('attributes', {}).setdefault(CCU_FIELD, 'rs')
     return {'proxies': proxies, 'services': PLATFORM_SERVICES}
 
 
@@ -506,7 +521,7 @@ def make_icon(spec, out):
 WIDGET_COMPONENT_ID = 501
 
 
-def build_start_widget(spec, app_id, icon_src, out, pkg_out=None):
+def build_start_widget(spec, app_id, icon_src, out, pkg_out=None, language='en'):
     """app.json "startWidget" -> rhmiDataStartWidget/ (installed format), the home-screen widget.
 
     With pkg_out, also the package format inside source/ (application.json with uiDescriptions
@@ -551,8 +566,11 @@ def build_start_widget(spec, app_id, icon_src, out, pkg_out=None):
                                              'SelectionName': {'value': sid_name, 'type': 'StringId'},
                                              'SelectionIcon': {'value': icon, 'type': 'ResourceId'}}}}}}}
     json.dump(ui, open(os.path.join(out, 'uiDescription', 'uiDescription.json'), 'w', encoding='utf-8', newline='\n'), indent=1)
+    widget_strings = {sid_name: name}
+    if language == 'zh-CN':
+        widget_strings.update({'SID_CN_DYNAMIC_%04d' % n: '' for n in range(256)})
     for lang in LANGS:
-        json.dump({sid_name: name}, open(os.path.join(out, 'strings', lang + '.json'), 'w', encoding='utf-8', newline='\n'), ensure_ascii=False)
+        json.dump(widget_strings, open(os.path.join(out, 'strings', lang + '.json'), 'w', encoding='utf-8', newline='\n'), ensure_ascii=False)
     shutil.copy(icon_src, os.path.join(out, 'resources', icon))
     if pkg_out:
         shutil.rmtree(pkg_out, ignore_errors=True)
@@ -570,9 +588,24 @@ def build_start_widget(spec, app_id, icon_src, out, pkg_out=None):
         open(os.path.join(pkg_out, 'uiDescriptions', 'ID7', 'application.xml'), 'w', encoding='utf-8', newline='\n').write(xml)
         json.dump(ui, open(os.path.join(pkg_out, 'uiDescriptions', 'ID7', 'uiDescription.json'), 'w', encoding='utf-8', newline='\n'), indent=1)
         for lang in LANGS:
-            json.dump({sid_name: name}, open(os.path.join(pkg_out, 'variantGroups', 'Common', 'texts', lang + '.json'), 'w', encoding='utf-8', newline='\n'), ensure_ascii=False)
+            json.dump(widget_strings, open(os.path.join(pkg_out, 'variantGroups', 'Common', 'texts', lang + '.json'), 'w', encoding='utf-8', newline='\n'), ensure_ascii=False)
         shutil.copy(icon_src, os.path.join(pkg_out, 'variantGroups', 'Common', 'images', icon))
     return {'component': comp, 'layout': ui['containers']['500']['components'][str(WIDGET_COMPONENT_ID)]['cells']['Widget']['value']}
+
+
+def check_catalog_glyphs(font_dir, catalogs):
+    available = set()
+    for atlas in sorted(os.scandir(font_dir), key=lambda entry: entry.name):
+        if atlas.name.endswith('.json'):
+            with open(atlas.path, encoding='utf-8') as file:
+                sizes = json.load(file)['sizes']
+            available.update(set.intersection(*(set(size['glyphs']) for size in sizes)))
+    for language, words in catalogs.items():
+        missing = sorted({char for word in words.values() for char in word
+                          if char not in '\r\n\t' and str(ord(char)) not in available})
+        if missing:
+            glyphs = ', '.join(f'{char!r} (U+{ord(char):04X})' for char in missing)
+            raise ValueError(f'{language} catalog needs glyphs missing from the packaged atlases: {glyphs}')
 
 
 def build(app_id, language='en', preview_only=False):
@@ -583,6 +616,7 @@ def build(app_id, language='en', preview_only=False):
     adir = os.path.join(APPS, app_id)
     spec = json.load(open(os.path.join(adir, 'app.json'), encoding='utf-8'))
     spec = localize_spec(spec, language)
+    hmi_locales = discover_hmi_locales() if language == 'en' else {}
     spec.setdefault('id', app_id)
     ver = spec['version']
     stage = os.path.join(DIST, app_id)
@@ -594,6 +628,12 @@ def build(app_id, language='en', preview_only=False):
     os.makedirs(os.path.join(src, 'config'))
     os.makedirs(os.path.join(src, 'node_modules', 'oap-sdk'))
 
+    if hmi_locales:
+        spec.setdefault('signals', {})['de.bmw.infotainment.hmi.hmicontext.HMIContext'] = {
+            '_instances': ['HMI_CID'],
+            '_optional': 'following the head unit display language',
+            'currentDisplayLanguage': 'rs',
+        }
     manifest = manifest_for(json.loads(json.dumps(spec)))
     missing = fit_to_unit(manifest, spec)
     for what, loses in missing.items():
@@ -719,10 +759,12 @@ def build(app_id, language='en', preview_only=False):
         if app_id == 'dtc_scanner':
             shutil.copy(os.path.join(KIT, 'localization', 'fonts', 'diagnostic-zh-CN.json'),
                         os.path.join(src, 'javascript', 'kit', 'fonts', 'cjk.json'))
-    if credit(language):
-        # The translation credit in the installed entry code, as plain comments.
+    credits = [credit(tag) for tag in (hmi_locales or [language])]
+    comments = [line for entry_credit in credits if entry_credit for line in entry_credit['comment']]
+    if comments:
+        # Credit every translation bundled with the app.
         entry = os.path.join(src, 'javascript', 'app.js')
-        comment = ''.join('// %s\n' % line for line in credit(language)['comment'])
+        comment = ''.join('// %s\n' % line for line in comments)
         with open(entry, 'rb') as file:
             body = file.read()
         with open(entry, 'wb') as file:
@@ -731,6 +773,13 @@ def build(app_id, language='en', preview_only=False):
     rt_spec['stateIds'] = state_ids
     json.dump(rt_spec, open(os.path.join(src, 'javascript', 'kit', 'app-spec.json'), 'w', encoding='utf-8', newline='\n'), indent=1)
     locale = {'language': language, 'strings': load_locale(language)}
+    if hmi_locales:
+        locale['hmiStrings'] = dict(en=locale['strings'])
+        locale['hmiStrings'].update({tag: load_locale(tag) for tag in hmi_locales})
+        check_catalog_glyphs(os.path.join(src, 'javascript', 'kit', 'fonts'), locale['hmiStrings'])
+        locale['hmiLanguages'] = {
+            name: tag for tag, resources in hmi_locales.items() for name in resources['hmiLanguages']
+        }
     if credit(language):
         locale['credit'] = credit(language)['corner']
     json.dump(locale, open(os.path.join(src, 'javascript', 'kit', 'locale.json'), 'w', encoding='utf-8', newline='\n'), ensure_ascii=False)
@@ -771,8 +820,13 @@ def build(app_id, language='en', preview_only=False):
         os.makedirs(os.path.join(pr, 'uiDescriptions', h))
         open(os.path.join(pr, 'uiDescriptions', h, 'application.xml'), 'w', encoding='utf-8', newline='\n').write(x)
         json.dump(d, open(os.path.join(pr, 'uiDescriptions', h, 'uiDescription.json'), 'w', encoding='utf-8', newline='\n'), indent=1)
-    for lang in LANGS:
-        json.dump(strings, open(os.path.join(pr, 'variantGroups', 'Common', 'texts', lang + '.json'), 'w', encoding='utf-8', newline='\n'), ensure_ascii=False)
+    bundles = dict.fromkeys(LANGS, strings)
+    for tag, resources in hmi_locales.items():
+        words = locale['hmiStrings'][tag]
+        translated = {key: localize_text(value, words) for key, value in strings.items()}
+        bundles.update(dict.fromkeys(resources['rhmiLocales'], translated))
+    for lang, bundle in bundles.items():
+        json.dump(bundle, open(os.path.join(pr, 'variantGroups', 'Common', 'texts', lang + '.json'), 'w', encoding='utf-8', newline='\n'), ensure_ascii=False)
     make_icon(spec, os.path.join(pr, 'variantGroups', 'Common', 'images', icon))
 
     ir = os.path.join(stage, 'rhmiData')
@@ -788,12 +842,12 @@ def build(app_id, language='en', preview_only=False):
     json.dump(ij, open(os.path.join(ir, 'application.json'), 'w', encoding='utf-8', newline='\n'), separators=(',', ':'))
     open(os.path.join(ir, 'uiDescription', 'application.xml'), 'w', encoding='utf-8', newline='\n').write(xml)
     json.dump(uidesc, open(os.path.join(ir, 'uiDescription', 'uiDescription.json'), 'w', encoding='utf-8', newline='\n'), indent=1)
-    for lang in LANGS:
-        json.dump(strings, open(os.path.join(ir, 'strings', lang + '.json'), 'w', encoding='utf-8', newline='\n'), ensure_ascii=False)
+    for lang, bundle in bundles.items():
+        json.dump(bundle, open(os.path.join(ir, 'strings', lang + '.json'), 'w', encoding='utf-8', newline='\n'), ensure_ascii=False)
     shutil.copy(os.path.join(pr, 'variantGroups', 'Common', 'images', icon), os.path.join(ir, 'resources', icon))
     if spec.get('startWidget'):
         info = build_start_widget(spec, app_id, os.path.join(ir, 'resources', icon), os.path.join(stage, 'rhmiDataStartWidget'),
-                                  os.path.join(src, 'rhmiDataStartWidget'))
+                                  os.path.join(src, 'rhmiDataStartWidget'), language=language)
         print('  home-screen widget: %s (%s)' % (info['component'], info['layout']))
 
     # --- installer helpers + metadata ---

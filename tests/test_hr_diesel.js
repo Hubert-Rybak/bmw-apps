@@ -534,7 +534,7 @@ const stand = (o) => Object.assign({ replied: false, family: null, index: null, 
 test('main: every page in the demo, with no link and on a petrol engine unit, draws without an error', async () => {
     const demo = await app({ reader: stand(), sets: { demo: 'auto' } });
     assert.ok(/FILTER OK|REGENERATING|REGENERATION DUE/.test(demo.pages[0]), 'DPF status: ' + demo.pages[0].slice(0, 300));
-    assert.ok(/DEMO/.test(demo.pages[0]));
+    assert.ok(/\bDemo\b/i.test(demo.pages[0]), 'the demo badge is shown');
     assert.ok(/ min /.test(demo.pages[1] + ' ') && / g/.test(demo.pages[1]), 'the demo log: ' + demo.pages[1].slice(0, 400));
     assert.ok(/ppm/.test(demo.pages[2]), 'AdBlue (NOx in ppm): ' + demo.pages[2].slice(0, 300));
     assert.ok(/OPEN|CLOSED/.test(demo.pages[3]), 'Engine: ' + demo.pages[3].slice(0, 300));
